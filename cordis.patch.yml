@@ -1,0 +1,3 @@
+- insert:
+    - id: firefox-plan-preview
+      name: '@local/firefox-plan-preview'
