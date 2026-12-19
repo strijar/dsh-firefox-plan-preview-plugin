@@ -1,4 +1,9 @@
-/** Compatibility for Firefox versions that expose the plan host in the path. */
+/**
+ * Compatibility for browsers whose URL parser leaves the authority of an
+ * unknown non-special scheme in the path (Gecko bugs 1374505/1855873): every
+ * `dsh-resource://…` address — files, plans, subagent chats, reviews — then
+ * reads an empty `hostname`, so the resource model resolves no protocol.
+ */
 window.__ModuleLoader__.load({
   id: '@local/firefox-plan-preview',
   factory() {
@@ -75,29 +80,51 @@ window.__ModuleLoader__.load({
           return () => { current?.abort(); unregister() }
         }, 'plan preview: conversation menu')
 
+        // Only patch a parser that reproduces the deviation; a browser that
+        // reads the host per WHATWG (Chromium, fixed Gecko) keeps its own.
         const probe = new URL('dsh-resource://plan/session/call')
         if (probe.hostname !== '' || probe.pathname !== '//plan/session/call') return
 
         ctx.effect(() => {
           const proto = URL.prototype
-          const original = Object.getOwnPropertyDescriptor(proto, 'hostname')
-          if (!original?.configurable || !original.get) {
+          const hostDescriptor = Object.getOwnPropertyDescriptor(proto, 'hostname')
+          const pathDescriptor = Object.getOwnPropertyDescriptor(proto, 'pathname')
+          if (!hostDescriptor?.configurable || !hostDescriptor.get) {
             throw new Error('Firefox plan preview requires a configurable URL hostname getter.')
           }
+          const nativeHostname = hostDescriptor.get
+          const nativePathname = pathDescriptor?.configurable ? pathDescriptor.get : undefined
           function hostname() {
-            const value = original.get.call(this)
-            if (value === '' && this.protocol === 'dsh-resource:' && this.href.startsWith('dsh-resource://plan/')) {
-              return 'plan'
+            const value = nativeHostname.call(this)
+            if (value === '' && this.protocol === 'dsh-resource:' && this.href.startsWith('dsh-resource://')) {
+              // The parser left the authority in the path: `//file/session/…`.
+              return /^dsh-resource:\/\/([^/?#]*)/.exec(this.href)?.[1] ?? ''
             }
             return value
           }
-          Object.defineProperty(proto, 'hostname', { ...original, get: hostname })
+          function pathname() {
+            const value = nativePathname?.call(this)
+            if (value === undefined || !value.startsWith('//')) return value
+            if (this.protocol !== 'dsh-resource:' || nativeHostname.call(this) !== '') return value
+            // Drop the authority the parser left at the front of the path, so
+            // path patterns and the subagent-chat parser read WHATWG parts.
+            const cut = value.indexOf('/', 2)
+            return cut === -1 ? '' : value.slice(cut)
+          }
+          Object.defineProperty(proto, 'hostname', { ...hostDescriptor, get: hostname })
+          const installed = [['hostname', hostDescriptor, hostname]]
+          if (nativePathname !== undefined) {
+            Object.defineProperty(proto, 'pathname', { ...pathDescriptor, get: pathname })
+            installed.push(['pathname', pathDescriptor, pathname])
+          }
           return () => {
-            if (Object.getOwnPropertyDescriptor(proto, 'hostname')?.get === hostname) {
-              Object.defineProperty(proto, 'hostname', original)
+            for (const [key, descriptor, get] of installed) {
+              if (Object.getOwnPropertyDescriptor(proto, key)?.get === get) {
+                Object.defineProperty(proto, key, descriptor)
+              }
             }
           }
-        }, 'firefox-plan-preview: plan URL compatibility')
+        }, 'firefox-plan-preview: dsh-resource URL compatibility')
       },
     }
   },
